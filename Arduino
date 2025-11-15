@@ -1,0 +1,275 @@
+/* 
+  Autonomous Pollination Rover - Arduino Mega Control Sketch (4 servos)
+  - Ethernet + MQTT (PubSubClient)
+  - Controls 4 servos (4-DOF arm)
+  - Emergency stop, limit switches, heartbeat/status publish
+  - Command protocol (text):
+      Topic: rover/control
+      Payload examples:
+        "SET,90,45,30,120"    -> set servo angles (deg) for joints 0..3
+        "REL,10,-5,0,0"       -> relative move (adds to current angles)
+        "HOME"                -> go to home preset
+        "STOP"                -> stop motion (no movement)
+        "EMSTOP"              -> trigger emergency stop state
+        "RESET"               -> clear emergency stop
+        "PING"                -> request status ack
+  - Publishes:
+      rover/status  -> "OK,angles:90,45,...,emstop:0"
+      rover/event   -> events like "EMSTOP_TRIGGERED", "LIMIT_SWITCH,1"
+*/
+
+#include <SPI.h>
+#include <Ethernet.h>
+#include <PubSubClient.h>
+#include <Servo.h>
+
+/* === CONFIGURATION === */
+// Network (edit to match your network)
+byte mac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
+IPAddress ip(192,168,1,150);          // Arduino static IP
+IPAddress mqttServer(192,168,1,100); // MQTT broker IP (Jetson/Mosquitto)
+
+const char* clientId = "RoverArduinoMega4";
+
+/* Pins */
+const int NUM_SERVOS = 4;
+const int servoPins[NUM_SERVOS] = {2, 3, 4, 5};   // PWM signal pins for 4 servos
+const int EMERGENCY_PIN = 22;                     // Emergency stop (active LOW)
+const int LIMIT_PINS[NUM_SERVOS] = {23,24,25,26}; // Limit/home switches per joint (active LOW)
+const int LED_STATUS = 13;                        // onboard LED
+
+/* Motion settings */
+const int SERVO_MIN = 0;      // degrees
+const int SERVO_MAX = 180;    // degrees
+const int MOVE_STEP_DELAY = 20; // ms between micro-steps
+const unsigned long HEARTBEAT_INTERVAL = 2000; // ms
+
+/* === GLOBALS === */
+EthernetClient ethClient;
+PubSubClient mqttClient(ethClient);
+Servo servos[NUM_SERVOS];
+int targetAngles[NUM_SERVOS] = {90,90,90,90}; // default home positions
+int currentAngles[NUM_SERVOS] = {90,90,90,90};
+bool moving = false;
+volatile bool emStop = false;
+unsigned long lastHeartbeat = 0;
+
+/* Forward declarations */
+void mqttCallback(char* topic, byte* payload, unsigned int length);
+void mqttReconnect();
+void publishStatus();
+void handleCommand(const String &cmd);
+void smoothMoveStep();
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_STATUS, OUTPUT);
+  pinMode(EMERGENCY_PIN, INPUT_PULLUP); // active LOW
+
+  for (int i=0; i<NUM_SERVOS; ++i) {
+    pinMode(LIMIT_PINS[i], INPUT_PULLUP); // active LOW
+  }
+
+  // Attach servos & move to initial positions
+  for (int i=0; i<NUM_SERVOS; ++i) {
+    servos[i].attach(servoPins[i]);
+    currentAngles[i] = constrain(currentAngles[i], SERVO_MIN, SERVO_MAX);
+    targetAngles[i] = currentAngles[i];
+    servos[i].write(currentAngles[i]);
+    delay(50);
+  }
+
+  // Network init (static IP)
+  Ethernet.begin(mac, ip);
+  delay(1500);
+
+  mqttClient.setServer(mqttServer, 1883);
+  mqttClient.setCallback(mqttCallback);
+
+  mqttReconnect();
+  lastHeartbeat = millis();
+}
+
+void loop() {
+  // Emergency check
+  if (digitalRead(EMERGENCY_PIN) == LOW) {
+    if (!emStop) {
+      emStop = true;
+      mqttClient.publish("rover/event", "EMSTOP_TRIGGERED");
+      Serial.println("EMERGENCY STOP TRIGGERED!");
+    }
+  }
+
+  if (emStop) {
+    digitalWrite(LED_STATUS, (millis() / 250) % 2);
+    if (!mqttClient.connected()) mqttReconnect();
+    mqttClient.loop();
+    if (millis() - lastHeartbeat > 3000) {
+      publishStatus();
+      lastHeartbeat = millis();
+    }
+    return;
+  }
+
+  if (!mqttClient.connected()) mqttReconnect();
+  mqttClient.loop();
+
+  // Move servos smoothly toward targets
+  smoothMoveStep();
+
+  if (millis() - lastHeartbeat >= HEARTBEAT_INTERVAL) {
+    publishStatus();
+    lastHeartbeat = millis();
+  }
+
+  // Limit switches check
+  for (int i=0; i<NUM_SERVOS; ++i) {
+    if (digitalRead(LIMIT_PINS[i]) == LOW) {
+      String ev = "LIMIT_SWITCH," + String(i);
+      mqttClient.publish("rover/event", ev.c_str());
+      Serial.println("Limit switch triggered on joint: " + String(i));
+      targetAngles[i] = currentAngles[i];
+    }
+  }
+}
+
+/* MQTT callback */
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String msg;
+  for (unsigned int i=0; i<length; i++) msg += (char)payload[i];
+  msg.trim();
+  Serial.println("MQTT in: " + msg);
+  handleCommand(msg);
+}
+
+/* Command handler */
+void handleCommand(const String &cmd) {
+  if (cmd.length() == 0) return;
+
+  int idx = cmd.indexOf(',');
+  String head = (idx == -1) ? cmd : cmd.substring(0, idx);
+  head.toUpperCase();
+
+  if (head == "SET") {
+    // SET,a0,a1,a2,a3
+    int vals[NUM_SERVOS];
+    bool ok = true;
+    String rest = (idx==-1) ? "" : cmd.substring(idx+1);
+    int lastPos = 0;
+    for (int i=0;i<NUM_SERVOS;i++) {
+      int commaPos = rest.indexOf(',', lastPos);
+      String piece;
+      if (commaPos == -1 && i < NUM_SERVOS-1) { ok = false; break; }
+      if (commaPos == -1) piece = rest.substring(lastPos);
+      else piece = rest.substring(lastPos, commaPos);
+      piece.trim();
+      if (piece.length()==0) { ok=false; break; }
+      vals[i] = piece.toInt();
+      lastPos = (commaPos==-1) ? rest.length() : commaPos+1;
+    }
+    if (ok) {
+      for (int i=0;i<NUM_SERVOS;i++) targetAngles[i] = constrain(vals[i], SERVO_MIN, SERVO_MAX);
+      moving = true;
+      mqttClient.publish("rover/event", "CMD_SET_ACCEPTED");
+    } else {
+      mqttClient.publish("rover/event", "CMD_SET_INVALID");
+    }
+  }
+  else if (head == "REL") {
+    // REL,off0,off1,off2,off3
+    String rest = (idx==-1) ? "" : cmd.substring(idx+1);
+    int lastPos = 0;
+    for (int i=0;i<NUM_SERVOS;i++) {
+      int commaPos = rest.indexOf(',', lastPos);
+      String piece;
+      if (commaPos == -1 && i < NUM_SERVOS-1) piece = (lastPos<rest.length()) ? rest.substring(lastPos) : "0";
+      else if (commaPos == -1) piece = rest.substring(lastPos);
+      else piece = rest.substring(lastPos, commaPos);
+      piece.trim();
+      int off = (piece.length()==0) ? 0 : piece.toInt();
+      targetAngles[i] = constrain(currentAngles[i] + off, SERVO_MIN, SERVO_MAX);
+      lastPos = (commaPos==-1) ? rest.length() : commaPos+1;
+    }
+    moving = true;
+    mqttClient.publish("rover/event", "CMD_REL_ACCEPTED");
+  }
+  else if (head == "HOME") {
+    int home[NUM_SERVOS] = {90,90,90,90};
+    for (int i=0;i<NUM_SERVOS;i++) targetAngles[i] = home[i];
+    moving = true;
+    mqttClient.publish("rover/event", "CMD_HOME_STARTED");
+  }
+  else if (head == "STOP") {
+    for (int i=0;i<NUM_SERVOS;i++) targetAngles[i] = currentAngles[i];
+    moving = false;
+    mqttClient.publish("rover/event", "CMD_STOPPED");
+  }
+  else if (head == "EMSTOP") {
+    emStop = true;
+    mqttClient.publish("rover/event", "CMD_EMSTOP_SET");
+    Serial.println("EMSTOP via MQTT");
+  }
+  else if (head == "RESET") {
+    emStop = false;
+    mqttClient.publish("rover/event", "CMD_EMSTOP_CLEARED");
+    Serial.println("EMSTOP CLEARED");
+  }
+  else if (head == "PING") {
+    publishStatus();
+  }
+  else {
+    mqttClient.publish("rover/event", "CMD_UNKNOWN");
+  }
+}
+
+/* Smooth micro-step movement */
+void smoothMoveStep() {
+  bool anyChange = false;
+  for (int i=0;i<NUM_SERVOS;i++) {
+    if (currentAngles[i] < targetAngles[i]) {
+      currentAngles[i]++;
+      anyChange = true;
+    } else if (currentAngles[i] > targetAngles[i]) {
+      currentAngles[i]--;
+      anyChange = true;
+    }
+    servos[i].write(currentAngles[i]);
+  }
+  if (anyChange) {
+    moving = true;
+    delay(MOVE_STEP_DELAY);
+  } else {
+    if (moving) mqttClient.publish("rover/event", "MOVE_COMPLETE");
+    moving = false;
+  }
+}
+
+/* MQTT reconnect */
+void mqttReconnect() {
+  if (mqttClient.connected()) return;
+  Serial.print("Connecting to MQTT...");
+  while (!mqttClient.connected()) {
+    if (mqttClient.connect(clientId)) {
+      Serial.println("connected");
+      mqttClient.subscribe("rover/control");
+      mqttClient.publish("rover/event", "ARDUINO_CONNECTED_4");
+      publishStatus();
+    } else {
+      Serial.print(".");
+      delay(1000);
+    }
+  }
+}
+
+/* Publish status */
+void publishStatus() {
+  String s = "OK,angles:";
+  for (int i=0;i<NUM_SERVOS;i++) {
+    s += String(currentAngles[i]);
+    if (i<NUM_SERVOS-1) s += ",";
+  }
+  s += ",emstop:";
+  s += (emStop ? "1" : "0");
+  mqttClient.publish("rover/status", s.c_str());
+  Serial.println("Status published: " + s);
+}
